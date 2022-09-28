@@ -28,7 +28,7 @@ Gem::Specification.new do |spec|
     'lib/mtik/request.rb',
     'lib/mtik/timeouterror.rb'
   ]
-  spec.add_runtime_dependency 'async'
+  spec.add_runtime_dependency 'async', '~> 2.1.0'
 
 
   spec.executables = [ 'tikcli', 'tikcommand', 'tikfetch' ]

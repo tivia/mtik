@@ -41,6 +41,7 @@ class MTik::Connection
   require 'digest/md5'
   require 'openssl'
   require 'async'
+  require 'console'
 
   ## Initialize/construct the new _MTik_ object.  One or more
   ## key/value pair style arguments must be specified. The one
@@ -482,6 +483,8 @@ class MTik::Connection
     else
       @sock.recv(buffer_size)
     end
+  rescue StandardError => e
+    Console.logger.error(e)
   end
 
   # 2 cases for backwards compatibility
