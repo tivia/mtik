@@ -41,6 +41,7 @@ class MTik::Connection
   require 'digest/md5'
   require 'openssl'
   require 'async'
+  require 'async/io'
   require 'console'
 
   ## Initialize/construct the new _MTik_ object.  One or more
@@ -163,14 +164,17 @@ class MTik::Connection
     
     if @conn_timeout && defined?(@task)
       begin
+        endpoint = Async::IO::Endpoint.tcp(@host, @port)
+
         @task.with_timeout(@conn_timeout) do
-          @sock = TCPSocket.new(@host, @port)
+          @sock = Async::IO::Stream.new(endpoint.connect)
+          # @sock = TCPSocket.new(@host, @port)
         end
       rescue Async::TimeoutError
         raise Errno::ETIMEDOUT
       end
     else
-        @sock = TCPSocket.new(@host, @port)
+      @sock = TCPSocket.new(@host, @port)
     end
 
     ## TODO: Perhaps catch more errors
@@ -471,7 +475,8 @@ class MTik::Connection
     if @ssl_sock
       @ssl_sock.write(req.request)
     else
-      @sock.send(req.request, 0)
+      # @sock.send(req.request, 0)
+      @sock.write(req.request)
     end
 
     return req
@@ -481,10 +486,9 @@ class MTik::Connection
     if @ssl_sock
       recv_openssl(buffer_size)
     else
-      @sock.recv(buffer_size)
+      # @sock.recv(buffer_size)
+      @sock.read_partial(buffer_size)
     end
-  rescue StandardError => e
-    Console.logger.error(e)
   end
 
   # 2 cases for backwards compatibility
