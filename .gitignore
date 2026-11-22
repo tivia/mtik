@@ -1,3 +1,4 @@
-.NOTES
-doc
-pkg
+/pkg
+/doc
+*.gem
+Gemfile.lock

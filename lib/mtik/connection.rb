@@ -1,751 +1,752 @@
-############################################################################
-## A Ruby library implementing the Ruby MikroTik API
-############################################################################
-## Author::    Aaron D. Gifford - http://www.aarongifford.com/
-## Copyright:: Copyright (c) 2009-2011, InfoWest, Inc.
-## License::   BSD license
-##
-## Redistribution and use in source and binary forms, with or without
-## modification, are permitted provided that the following conditions
-## are met:
-## 1. Redistributions of source code must retain the above copyright
-##    notice, the above list of authors and contributors, this list of
-##    conditions and the following disclaimer.
-## 2. Redistributions in binary form must reproduce the above copyright
-##    notice, this list of conditions and the following disclaimer in the
-##    documentation and/or other materials provided with the distribution.
-## 3. Neither the name of the author(s) or copyright holder(s) nor the
-##    names of any contributors may be used to endorse or promote products
-##    derived from this software without specific prior written permission.
-##
-## THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDER(S), AUTHOR(S) AND
-## CONTRIBUTORS ``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING,
-## INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY
-## AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL
-## IN NO EVENT SHALL THE COPYRIGHT HOLDER(S), AUTHOR(S), OR CONTRIBUTORS BE
-## LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-## DCONSEQUENTIAL AMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-## SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-## INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-## CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-## ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
-## THE POSSIBILITY OF SUCH DAMAGE.
-############################################################################
-# encoding: ASCII-8BIT
+# frozen_string_literal: true
 
-## The MTik::Connection class is the workhorse where most stuff gets done.
-## Create an instance of this object to connect to a MikroTik device via
-## the API and execute commands (requests) and receive responses (replies).
-class MTik::Connection
-  require 'socket'
-  require 'digest/md5'
-  require 'openssl'
+require 'digest/md5'
+require 'uri'
 
-  ## Initialize/construct the new _MTik_ object.  One or more
-  ## key/value pair style arguments must be specified. The one
-  ## required argument is the host or IP of the device to connect
-  ## to.
-  ## +host+:: This is the only _required_ argument. Example:
-  ##          <i> :host => "rb411.example.org" </i>
-  ## +ssl+::  Use SSL to encrypt communications
-  ## +port+:: Override the default API port (8728/8729)
-  ## +user+:: Override the default API username ('admin')
-  ## +pass+:: Override the default API password (blank)
-  ## +conn_timeout+:: Override the default connection
-  ##                  timeout (60 seconds)
-  ## +cmd_timeout+::  Override the default command timeout
-  ##                  (60 seconds) -- the number of seconds
-  ##                  to wait for additional API input.
-  ## +unencrypted_plaintext+::  Attempt to use the 6.43+ login API even without SSL
-  def initialize(args)
-    @sock                  = nil
-    @ssl_sock              = nil
-    @requests              = Hash.new
-    @use_ssl               = args[:ssl] || MTik::USE_SSL
-    @unencrypted_plaintext = args[:unecrypted_plaintext]
-    @host                  = args[:host]
-    @port                  = args[:port] || (@use_ssl ? MTik::PORT_SSL : MTik::PORT)
-    @user                  = args[:user] || MTik::USER
-    @pass                  = args[:pass] || MTik::PASS
-    @conn_timeout          = args[:conn_timeout] || MTik::CONN_TIMEOUT
-    @cmd_timeout           = args[:cmd_timeout]  || MTik::CMD_TIMEOUT
-    @data                  = ''
-    @parsing               = false  ## Recursion flag
-    @os_version            = nil
+module MTik
+  ## A connection to one RouterOS device.
+  ##
+  ## == Concurrency model
+  ##
+  ## Every request is tagged, so many requests can be in flight on the same
+  ## connection at once. Any number of fibers (or threads) may share one
+  ## connection: whichever waiter finds the socket idle becomes the *reader*,
+  ## reads one sentence *without holding any lock*, routes it to the request
+  ## that owns the tag and wakes everybody up (ConditionVariable). Callbacks
+  ## always run in the fiber that waits for that request, never inside the
+  ## reader, so a callback may freely issue new commands on the same
+  ## connection (e.g. '/cancel').
+  ##
+  ## Under a Fiber::Scheduler (Async, Falcon) waiting for the router yields
+  ## the fiber; in plain threads it blocks only the calling thread.
+  ##
+  ## == Failure model
+  ##
+  ## * Network errors, idle timeouts (+cmd_timeout+) and protocol violations
+  ##   leave the stream in an unknown state: the connection is closed and
+  ##   *every* pending request fails with the same error. Nothing is retried
+  ##   automatically because RouterOS commands are not idempotent.
+  ## * A per call deadline (+timeout:+ in #call / #wait_for_request) only
+  ##   cancels that request on the router ('/cancel') and raises
+  ##   MTik::TimeoutError for that caller; the connection stays usable.
+  class Connection
+    DEFAULT_ENCODING = 'ISO-8859-1'
+    SENSITIVE_WORD   = /\A=(password|response)=/
 
-    ## Initiate connection and immediately login to device:
-    login
-  end
+    attr_reader :host, :port, :user, :conn_timeout, :cmd_timeout, :encoding,
+                :requests, :created_at, :last_used_at
 
-  ## Return the number of currently outstanding requests
-  def outstanding
-    return @requests.length
-  end
-  attr_reader :requests, :host, :port, :user, :pass, :conn_timeout, :cmd_timeout,
-              :os_version
-
-  ## Internal utility function:
-  ## Sugar-coat ["0deadf0015"].pack('H*') so one can just do
-  ## "0deadf0015".hex2bin instead.  Prepend a '0' if the hex
-  ## string doesn't have an even number of digits.
-  def hex2bin(str)
-    return str.length % 2 == 0 ?
-      [str].pack('H*') :
-      ['0'+str].pack('H*')
-  end
-
-  ## Connect and login to the device using the API
-  def login
-    connect
-    unless connected?
-      raise MTik::Error.new("Login failed: Unable to connect to device.")
-    end
-
-    # Try using the the post-6.43 login API; on older routers this still initiates
-    # a regular challenge-response cycle.
-    if @use_ssl || @unencrypted_plaintext
-      # warn("SENDING PLAINTEXT PASSWORD OVER UNENCRYPTED CONNECTION") unless @use_ssl
-      reply = get_reply('/login',["=name=#{@user}","=password=#{@pass}"])
-      if reply.length == 1 && reply[0].length == 2 && reply[0].key?('!done')
-        v_6_43_login_successful = true
-      end
-    else
-      ## Just send first /login command to obtain the challenge, if not using SSL
-      reply = get_reply('/login')
-    end
-
-    unless v_6_43_login_successful
-      ## Make sure the reply has the info we expect for challenge-response authentication:
-      if reply.length != 1 || reply[0].length != 3 || !reply[0].key?('ret')
-        raise MTik::Error.new("Login failed: unexpected reply to login attempt.")
-      end
-
-      ## Grab the challenge from first (only) sentence in the reply:
-      challenge = hex2bin(reply[0]['ret'])
-
-      ## Generate reply MD5 hash and convert binary hash to hex string:
-      response  = Digest::MD5.hexdigest(0.chr + @pass + challenge)
-
-      ## Send second /login command with our response:
-      reply = get_reply('/login', '=name=' + @user, '=response=00' + response)
-      if reply[0].key?('!trap')
-        raise MTik::Error.new("Login failed: " + (reply[0].key?('message') ? reply[0]['message'] : 'Unknown error.'))
-      end
-      unless reply.length == 1 && reply[0].length == 2 && reply[0].key?('!done')
-        @sock.close
-        @sock = nil
-        raise MTik::Error.new('Login failed: Unknown response to login.')
-      end
-    end
-
-    ## Request the RouterOS version of the device as different versions
-    ## sometimes use slightly different command parameters:
-    reply = get_reply('/system/resource/getall')
-    if reply.first.key?('!re') && reply.first['version']
-      @os_version = reply.first['version']
-    end
-  end
-
-  ## Connect to the device
-  def connect
-    return unless @sock.nil?
-    ## TODO: Perhaps catch more errors
-    begin
-      addr = Socket.getaddrinfo(@host, nil)
-      @sock = Socket.new(Socket.const_get(addr[0][0]), Socket::SOCK_STREAM, 0)
+    ## Open a connection, yield it and always close it.
+    def self.open(**args)
+      conn = new(**args)
+      return conn unless block_given?
 
       begin
-        @sock.connect_nonblock(Socket.pack_sockaddr_in(@port, addr[0][3]))
-      rescue Errno::EINPROGRESS
-        ready = IO.select([@sock], [@sock], [], @conn_timeout)
-        if ready
-          @sock
-        else
-          raise Errno::ETIMEDOUT
+        yield conn
+      ensure
+        conn.close
       end
     end
 
-    connect_ssl(@sock) if @use_ssl
+    ## Options (all keyword arguments, string keys are accepted as well):
+    ## +host+::                  (required) hostname or IP
+    ## +port+::                  default 8728 (8729 with ssl)
+    ## +user+:: / +pass+::       credentials (default 'admin' / '')
+    ## +ssl+::                   use API-SSL
+    ## +ssl_verify+::            verify the router certificate (default false)
+    ## +ssl_ca_file+::, +ssl_ca_path+::, +ssl_hostname+::, +ssl_ciphers+::,
+    ## +ssl_min_version+::       TLS tuning
+    ## +ssl_anonymous+::         RouterOS api-ssl without certificate (ADH)
+    ## +unencrypted_plaintext+:: allow the post-6.43 login (password in clear
+    ##                           text) without SSL. The misspelled
+    ##                           +unecrypted_plaintext+ is also accepted.
+    ## +conn_timeout+::          seconds to resolve + connect + TLS (default 60)
+    ## +cmd_timeout+::           max seconds without receiving any byte while a
+    ##                           reply is expected (default 60)
+    ## +encoding+::              device charset (default 'ISO-8859-1': values
+    ##                           are converted to/from UTF-8). Use 'UTF-8' for
+    ##                           RouterOS 7 with UTF-8 names, or nil/:binary to
+    ##                           get raw bytes.
+    ## +max_word_size+::         reject words bigger than this (default 16 MiB)
+    ## +connect_retries+::       retries for transient connect errors (default 0)
+    ## +fetch_version+::         read /system/resource on login (default true,
+    ##                           otherwise #os_version is loaded lazily)
+    ## +keepalive+::             TCP keepalive (default true)
+    ## +logger+::                Logger (default MTik.logger)
+    ## +connect+::               false to skip connect/login in the constructor
+    def initialize(args = nil, **kwargs)
+      opts = (args || {}).merge(kwargs).transform_keys(&:to_sym)
 
-    rescue Errno::ECONNREFUSED, Errno::ETIMEDOUT, Errno::ENETUNREACH,
-           Errno::EHOSTUNREACH => e
-      @sock = nil
-      raise e ## Re-raise the exception
-    end
-  end
+      @host = opts[:host].to_s
+      raise ArgumentError, 'host is required' if @host.empty?
 
-  def connect_ssl(sock)
-    ssl_context = OpenSSL::SSL::SSLContext.new()
-    ssl_context.ciphers = ['HIGH']
-    ssl_socket = OpenSSL::SSL::SSLSocket.new(sock, ssl_context)
-    ssl_socket.sync_close = true
-    unless ssl_socket.connect
-      raise MTik::Error.new("Cannot establish SSL connection.")
-    end
-    @ssl_sock = ssl_socket
-  end
+      @use_ssl         = opts.fetch(:ssl, MTik::USE_SSL) ? true : false
+      @port            = Integer(opts[:port] || (@use_ssl ? MTik::PORT_SSL : MTik::PORT))
+      @user            = (opts[:user] || MTik::USER).to_s
+      @pass            = (opts[:pass] || MTik::PASS).to_s
+      @plaintext_login = opts[:unencrypted_plaintext] || opts[:unecrypted_plaintext] || opts[:plaintext_login] ? true : false
+      @conn_timeout    = opts[:conn_timeout] || MTik::CONN_TIMEOUT
+      @cmd_timeout     = opts[:cmd_timeout]  || MTik::CMD_TIMEOUT
+      @encoding        = normalize_encoding(opts.key?(:encoding) ? opts[:encoding] : DEFAULT_ENCODING)
+      @connect_retries = Integer(opts[:connect_retries] || 0)
+      @fetch_version   = opts.fetch(:fetch_version, true)
+      @keepalive       = opts.fetch(:keepalive, true)
+      @logger          = opts[:logger]
+      @ssl_options     = {
+        verify: opts[:ssl_verify], ca_file: opts[:ssl_ca_file], ca_path: opts[:ssl_ca_path],
+        hostname: opts[:ssl_hostname], anonymous: opts[:ssl_anonymous],
+        verify_hostname: opts.fetch(:ssl_verify_hostname, true),
+        cert: opts[:ssl_cert], key: opts[:ssl_key]
+      }.compact
+      @ssl_options[:ciphers]     = opts[:ssl_ciphers] if opts[:ssl_ciphers]
+      @ssl_options[:min_version] = opts[:ssl_min_version] if opts[:ssl_min_version]
 
-  ## Wait for and read exactly one sentence, regardless of content:
-  def get_sentence
-    ## TODO: Implement timeouts, detect disconnection, maybe do auto-reconnect
-    if @sock.nil?
-      raise MTik::Error.new("Cannot retrieve reply sentence--not connected.")
+      @decoder   = Protocol::Decoder.new(max_word_size: opts[:max_word_size] || 16 * 1024 * 1024)
+      @decode    = build_decoder
+      @requests  = {}
+      @mailbox   = [] # requests with undelivered sentences (legacy wait_* API)
+      @lock      = Mutex.new
+      @changed   = ConditionVariable.new
+      @write_lock = Mutex.new
+      @reading   = false
+      @broken    = nil
+      @transport = nil
+      @os_version = nil
+      @created_at = @last_used_at = Transport.monotonic
+
+      login unless opts[:connect] == false
+    rescue StandardError
+      close if @transport
+      raise
     end
-    sentence = Hash.new
-    oldlen = -1
-    while true ## read-data loop
-      if @data.length == oldlen
-        sleep(1)  ## Wait for some more data
+
+    # -- state ----------------------------------------------------------------
+
+    def connected? = !@transport.nil? && @transport.open? && @broken.nil?
+    def ssl? = @use_ssl
+    def outstanding = @lock.synchronize { @requests.size }
+
+    ## Password is intentionally excluded from #inspect (it used to leak into
+    ## logs and error trackers through exception messages).
+    def pass = @pass
+    def inspect = "#<MTik::Connection #{@user}@#{@host}:#{@port}#{' ssl' if @use_ssl} " \
+                  "#{connected? ? 'connected' : 'closed'} outstanding=#{@requests.size}>"
+    alias to_s inspect
+
+    ## RouterOS version ('6.49.10 (long-term)', '7.15.3 (stable)'...).
+    def os_version
+      return @os_version if @os_version || !connected?
+
+      load_os_version
+      @os_version
+    end
+
+    ## Major version as Integer (6, 7...) or nil.
+    def os_major = os_version&.to_i
+    def v7? = os_major.to_i >= 7
+
+    # -- connect / login ------------------------------------------------------
+
+    ## Opens the TCP/TLS connection. Raises Errno::ECONNREFUSED, ETIMEDOUT,
+    ## EHOSTUNREACH, ENETUNREACH, SocketError... exactly like the classic gem.
+    def connect
+      return self if connected?
+
+      close_transport
+      attempt = 0
+      begin
+        @transport = Transport.new(host: @host, port: @port, connect_timeout: @conn_timeout,
+                                   ssl: @use_ssl, ssl_options: @ssl_options,
+                                   keepalive: @keepalive).connect
+      rescue Errno::ETIMEDOUT, Errno::EHOSTUNREACH, Errno::ENETUNREACH, Errno::ECONNRESET => e
+        attempt += 1
+        raise if attempt > @connect_retries
+
+        backoff = [0.2 * (2**(attempt - 1)), 5].min * (0.5 + rand / 2)
+        log(:warn) { "connect to #{@host}:#{@port} failed (#{e.class}), retry #{attempt}/#{@connect_retries} in #{backoff.round(2)}s" }
+        sleep(backoff) # fiber scheduler aware
+        retry
+      end
+      @decoder.reset
+      @broken = nil
+      self
+    end
+
+    ## Connect (if needed) and authenticate.
+    def login
+      connect
+      if @use_ssl || @plaintext_login
+        reply = get_reply('/login', "=name=#{@user}", "=password=#{@pass}")
+        check_login_trap!(reply)
+        challenge = reply.find_sentence('ret')&.fetch('ret')
+        md5_login(challenge) if challenge # pre-6.43 router answered with a challenge
       else
-        while true  ## word parsing loop
-          bytes, word = get_tikword(@data)
-          @data[0, bytes] = ''
-          if word.nil?
-            break
-          end
-          if word.length == 0
-            ## Received END-OF-SENTENCE
-            if sentence.length == 0
-              raise MTik::Error.new("Received END-OF-SENTENCE from device with no sentence data.")
-            end
-            ## Debugging or verbose, show the received sentence:
-            if MTik::debug || MTik::verbose
-              sentence.each do |k, v|
-                if v.nil?
-                  STDERR.print ">>> '#{k}' (#{k.length})\n"
+        reply = get_reply('/login')
+        check_login_trap!(reply)
+        challenge = reply.find_sentence('ret')&.fetch('ret')
+        unless challenge
+          raise LoginError, 'Login failed: the device requires the post-6.43 login method; ' \
+                            'use ssl: true or unencrypted_plaintext: true.'
+        end
+
+        md5_login(challenge)
+      end
+      load_os_version if @fetch_version
+      self
+    rescue FatalError => e
+      close
+      raise LoginError, "Login failed: #{e.message}"
+    rescue StandardError
+      close
+      raise
+    end
+
+    def hex2bin(str) = [str.length.odd? ? "0#{str}" : str].pack('H*')
+
+    # -- sending --------------------------------------------------------------
+
+    def request_each(command, *args, &callback) = send_request(false, command, *args, &callback)
+    def request(command, *args, &callback) = send_request(true, command, *args, &callback)
+
+    ## Send a request without waiting. +await_completion+ may also be an
+    ## unsent MTik::Request, in which case +command+/+args+ are appended to it.
+    def send_request(await_completion, command, *args, &callback)
+      if await_completion.is_a?(Request)
+        req = await_completion
+        raise Error, 'Cannot MTik#send_request() with an already-completed MTik::Request object.' if req.done?
+
+        req.addarg(command)
+        req.addargs(*args)
+      else
+        req = Request.new(await_completion, command, *args, &callback)
+      end
+      req.conn(self)
+      req.send
+    end
+
+    ## Serialize and write a request (called by Request#send).
+    def xmit(req)
+      ensure_usable!
+      data = req.request
+      debug_sentence('<<<', req)
+      @lock.synchronize { @requests[req.tag] = req }
+      begin
+        @write_lock.synchronize { @transport.write(data, @cmd_timeout) }
+      rescue MTik::Error => e
+        fail_all!(e)
+        raise
+      end
+      @last_used_at = Transport.monotonic
+      req
+    end
+
+    ## Words converted to the device charset (characters that do not exist
+    ## in it are replaced by '?' instead of raising).
+    def encode_words(words)
+      words.map do |w|
+        if @encoding.nil? || w.encoding == Encoding::BINARY
+          w.b # raw bytes given by the caller are sent untouched
+        elsif @encoding == Encoding::UTF_8
+          w.encode(Encoding::UTF_8, invalid: :replace, undef: :replace).b
+        else
+          w.encode(@encoding, invalid: :replace, undef: :replace, replace: '?').b
+        end
+      end
+    end
+
+    # -- waiting --------------------------------------------------------------
+
+    ## Wait until +req+ completes, running its callbacks in the current fiber.
+    ## +timeout+ is an optional overall deadline for this request only.
+    def wait_for_request(req, timeout: nil)
+      deadline = timeout && Transport.monotonic + timeout
+      loop do
+        deliver(req)
+        break if req.done? && req.inbox.empty?
+
+        pump_until(deadline) { !req.inbox.empty? || req.done? }
+      rescue TimeoutError => e
+        raise unless e.is_a?(DeadlineExceeded)
+
+        abandon(req)
+        raise TimeoutError, "Time-out (#{timeout}s) waiting for reply to '#{req.command}'"
+      end
+      raise req.error if req.error && !(req.command == '/quit' && req.error.is_a?(FatalError))
+
+      req
+    ensure
+      # Caller left early (Async task stopped, `break`/exception in a
+      # callback...): cancel on the router and drop late replies, so nothing
+      # leaks and the stream stays consistent for the other users.
+      abandon(req) unless req.done?
+    end
+
+    ## Read at least one sentence and run the callbacks of every request
+    ## that received data (classic event-loop style API).
+    def wait_for_reply
+      if @lock.synchronize { @requests.empty? && @mailbox.empty? }
+        raise Error, 'Cannot retrieve reply--No request was made.'
+      end
+
+      pump_until(nil) { !@mailbox.empty? }
+      deliver_all
+    end
+
+    ## Keep reading until every outstanding request completed.
+    def wait_all
+      wait_for_reply until @lock.synchronize { @requests.empty? }
+      deliver_all
+    end
+
+    ## Send +command+, wait for '!done' and return the MTik::Reply.
+    ## Traps are returned inside the reply (classic behaviour).
+    def get_reply(command, *args, &callback)
+      req = send_request(true, command, *args, &callback)
+      wait_for_request(req)
+      req.reply
+    end
+
+    ## Like #get_reply but the callback runs for every sentence.
+    def get_reply_each(command, *args, &callback)
+      req = send_request(false, command, *args, &callback)
+      wait_for_request(req)
+      req.reply
+    end
+
+    ## Like #get_reply but raises MTik::TrapError on '!trap'.
+    def get_reply!(command, *args, &callback)
+      reply = get_reply(command, *args, &callback)
+      raise TrapError.new(command, reply.trap) if reply.trap?
+
+      reply
+    end
+
+    ## Modern, injection safe API. Returns an Array of Hashes (only the data
+    ## of '!re' sentences) or, for commands that return '=ret=' (add,
+    ## count-only), use #call_ret. Raises MTik::TrapError on '!trap'.
+    ##
+    ##   conn.call('/ppp/secret/print', query: { name: login }, proplist: %w[.id name])
+    ##   conn.call('/ppp/secret/set', { '.id' => id, 'disabled' => 'yes' })
+    ##
+    ## Keys are validated (letters, digits, '.', '-', '_'), values are sent
+    ## verbatim as length-prefixed words, so no value can inject another
+    ## parameter, query or command.
+    def call(command, params = nil, query: nil, proplist: nil, timeout: nil)
+      words = build_words(params, query, proplist)
+      req = send_request(true, command, *words)
+      wait_for_request(req, timeout: timeout)
+      raise TrapError.new(command, req.reply.trap) if req.reply.trap?
+
+      req.reply.records
+    end
+
+    ## Same as #call but returns the '=ret=' value (new .id, count...).
+    def call_ret(command, params = nil, query: nil, timeout: nil)
+      words = build_words(params, query, nil)
+      req = send_request(true, command, *words)
+      wait_for_request(req, timeout: timeout)
+      raise TrapError.new(command, req.reply.trap) if req.reply.trap?
+
+      req.reply.ret
+    end
+
+    ## Streams '!re' sentences of a long running command (monitor-traffic,
+    ## listen, interval=...) to the block. Return :stop (or call +stop.call+)
+    ## from the block to cancel the command on the router.
+    def stream(command, params = nil, query: nil, proplist: nil)
+      stopped = false
+      words = build_words(params, query, proplist)
+      req = send_request(false, command, *words) do |r, sentence|
+        next unless sentence.key?('!re') && !stopped
+
+        record = sentence.reject { |k, _| k == '!re' || k == '.tag' }
+        if yield(record) == :stop && r.sent?
+          stopped = true
+          r.cancel
+        end
+      end
+      wait_for_request(req)
+      trap = req.reply.trap
+      raise TrapError.new(command, trap) if trap && !stopped
+
+      nil
+    end
+
+    # -- closing --------------------------------------------------------------
+
+    ## Politely ends the session ('/quit') and closes the socket.
+    def quit
+      get_reply('/quit') if connected?
+    rescue MTik::Error, SystemCallError
+      nil
+    ensure
+      close
+    end
+
+    ## Closes the socket. Pending requests fail with MTik::ConnectionError.
+    def close
+      fail_all!(ConnectionError.new("Connection to #{@host}:#{@port} closed")) if @transport
+      close_transport
+      nil
+    end
+
+    # -- legacy helpers -------------------------------------------------------
+
+    def cbyte(str, offset) = str.b.getbyte(offset)
+
+    ## Parse one word from a binary string: returns [bytes_consumed, word] or
+    ## [0, nil] when more data is needed.
+    def get_tikword(data)
+      raise ArgumentError, "bad argument: expected String but got #{data.class}" unless data.is_a?(String)
+
+      decoder = Protocol::Decoder.new(max_word_size: Protocol::MAX_WORD_SIZE)
+      decoder << data
+      word = decoder.send(:next_word)
+      word ? [data.bytesize - decoder.buffered_bytes, word] : [0, nil]
+    rescue ProtocolError => e
+      raise ArgumentError, "bad argument: #{e.message}"
+    end
+
+    ## Make the router download +url+ to +filename+ ('/tool/fetch'),
+    ## reporting progress to the block: (status, total, bytes, request).
+    def fetch(url, filename = nil, timeout = nil, &callback)
+      uri = URI(url)
+      filename ||= File.basename(uri.path)
+      total = bytes = oldbytes = 0
+      done = false
+      lastactivity = Transport.monotonic
+
+      command = if @os_version && MTik.version_compare(@os_version, '4.9') < 1
+                  words = ['/tool/fetch', "=mode=#{uri.scheme}",
+                           "=src-path=#{uri.path}#{"?#{uri.query}" if uri.query && !uri.query.empty?}",
+                           "=dst-path=#{filename}"]
+                  words << '=port=80' if uri.scheme == 'http'
+                  words << '=port=443' if uri.scheme == 'https'
+                  words
                 else
-                  STDERR.print ">>> '#{k}=#{v}' (#{k.length+v.length+1})\n"
+                  ['/tool/fetch', "=url=#{url}", "=dst-path=#{filename}"]
                 end
-              end
-              STDERR.print ">>> END-OF SENTENCE\n\n"
+
+      get_reply_each(*command) do |r, s|
+        if s.key?('!re') && !done
+          status = s['status'] or raise Error, "Unknown response to '/tool/fetch': missing 'status' in response."
+          case status
+          when 'downloading'
+            total = s['total'].to_i
+            bytes = s['downloaded'].to_i
+            if bytes != oldbytes
+              oldbytes = bytes
+              lastactivity = Transport.monotonic
+            elsif timeout.to_f.positive? && Transport.monotonic - lastactivity > timeout && r.sent?
+              r.cancel # stalled
             end
-            if sentence.key?('!fatal')
-              ## Fatal error (or '/quit'):
-              close  ## Assume disconnection
-            end
-            ## Finished. Return the sentence:
-            return sentence
+            callback&.call(status, total, bytes, r)
+          when 'connecting', 'requesting'
+            callback&.call(status, 0, 0, r)
+          when 'failed', 'finished'
+            bytes = total if status == 'finished'
+            callback&.call(status, total, bytes, r)
+            done = true
+            r.cancel if r.sent?
           else
-            ## Add word to sentence
-            m = /^=?([^=]+)=(.*)$/.match(word)
-            unless m.nil?
-              sentence[m[1]] = m[2].dup.force_encoding('iso-8859-1').encode('utf-8')
-            else
-              sentence[word] = nil
-            end
+            raise Error, "Unknown status in '/tool/fetch' response: '#{status}'"
           end
-        end  ## word parsing loop
+        elsif s.key?('!trap') && !done
+          callback&.call(s['message'], total, bytes, r)
+        end
       end
-      oldlen = @data.length
-      ## Read some more data IF any is available:
-      sock = @ssl_sock || @sock
-      sel = IO.select([sock],nil,[sock], @cmd_timeout)
-      if sel.nil?
-        raise MTik::TimeoutError.new(
-          "Time-out while awaiting data with #{outstanding} pending " +
-          "requests: '" + @requests.values.map{|req| req.command}.join("' ,'") + "'"
-        )
+    end
+
+    ## Compare the current values of a section ('/ip/dns') with
+    ## +keyvaluepairs+ ({String|Regexp|Array => String|Proc}) and set the
+    ## ones that differ. The block receives (path, old_value, new_value).
+    def update_values(cmdpath, keyvaluepairs, &callback)
+      current = get_reply!("#{cmdpath}/getall").find_sentence('!re') || {}
+      changes = {}
+      keyvaluepairs.each do |matcher, value|
+        Array(matcher).each do |m|
+          keys = case m
+                 when String then current.key?(m) ? [m] : []
+                 when Regexp then current.keys.grep(m)
+                 else raise Error, "Invalid settings match class '#{m.class}' (expected Regexp or String)"
+                 end
+          keys.each do |key|
+            wanted = case value
+                     when Proc then value.call(key, current[key])
+                     when String then value
+                     else raise Error, "Invalid settings value class '#{value.class}' (expected String or Proc)"
+                     end
+            changes[key] = wanted if current[key] != wanted
+          end
+        end
       end
-      if sel[0].length == 1
-        @data += recv(8192)
-	raise MTik::Error.new(
-	  "Connection reset by peer while awaiting data with #{outstanding} pending " +
-	  "requests: '" + @requests.values.map{|req| req.command}.join("' ,'") + "'"
-	) if @data.empty?      
-      elsif sel[2].length == 1
-        raise MTik::Error.new(
-          "I/O (select) error while awaiting data with #{outstanding} pending " +
-          "requests: '" + @requests.values.map{|req| req.command}.join("' ,'") + "'"
-        )
+      changes.each do |key, wanted|
+        get_reply!("#{cmdpath}/set", "=#{key}=#{wanted}")
+        callback&.call("#{cmdpath}/#{key}", current[key], wanted)
       end
-    end  ## read-data loop
-  end
-
-  ## Keep reading replies until ALL outstanding requests have completed
-  def wait_all
-    while outstanding > 0
-      wait_for_reply
-    end
-  end
-
-  ## Keep reading replies until a SPECIFIC command has completed.
-  def wait_for_request(req)
-    while !req.done?
-      wait_for_reply
-    end
-  end
-
-  ## Read one or more reply sentences.
-  ## TODO: Implement timeouts, detect disconnection, maybe do auto-reconnect
-  def wait_for_reply
-    ## Sanity check:
-    if @data.length > 0 && !@parsing
-      raise MTik::Error.new("An unexpected #{@data.length} bytes were found from a previous reply. API utility may be buggy.\n")
-    end
-    if @requests.length < 1
-      raise MTik::Error.new("Cannot retrieve reply--No request was made.")
+      changes
     end
 
-    ## SENTENCE READING LOOP:
-    oldparsing = @parsing
-    @parsing = true
-    begin
-      ## Fetch a sentence:
-      sentence = get_sentence  ## This call must be ATOMIC or re-entrant safety fails
+    private
 
-      ## Check for '!fatal' before checking for a tag--'!fatal'
-      ## is never(???) tagged:
+    ## Raised internally when a per-call deadline (not the idle timeout)
+    ## expires; the connection is still healthy in that case.
+    class DeadlineExceeded < TimeoutError; end
+    private_constant :DeadlineExceeded
+
+    def ensure_usable!
+      raise @broken if @broken
+      raise ConnectionError, "Not connected to #{@host}:#{@port}" unless @transport&.open?
+    end
+
+    ## Block until +ready+ is true. The first waiter that finds nobody
+    ## reading becomes the reader for one sentence.
+    def pump_until(deadline, &ready)
+      @lock.synchronize do
+        loop do
+          return if ready.call
+          raise @broken if @broken
+          break unless @reading
+
+          left = deadline && deadline - Transport.monotonic
+          raise DeadlineExceeded, 'deadline exceeded' if left && left <= 0
+
+          @changed.wait(@lock, left)
+        end
+        @reading = true
+      end
+
+      begin
+        read_and_route(deadline)
+      ensure
+        @lock.synchronize do
+          @reading = false
+          @changed.broadcast
+        end
+      end
+    end
+
+    def read_and_route(deadline)
+      words = @decoder.next_sentence
+      until words
+        idle = @cmd_timeout
+        left = deadline && deadline - Transport.monotonic
+        raise DeadlineExceeded, 'deadline exceeded' if left && left <= 0
+
+        limited = left && (idle.nil? || left < idle)
+        begin
+          @decoder << @transport.read(limited ? left : idle)
+        rescue TimeoutError
+          # Bytes already received stay in the decoder, so stopping here on
+          # a per call deadline does not corrupt the stream.
+          raise DeadlineExceeded, 'deadline exceeded' if limited
+
+          raise TimeoutError, timeout_message
+        end
+        words = @decoder.next_sentence
+      end
+      @last_used_at = Transport.monotonic
+      sentence = Protocol.sentence_to_hash(words, @decode)
+      debug_sentence('>>>', sentence)
+      @lock.synchronize { route(sentence) }
+    rescue DeadlineExceeded
+      raise
+    rescue MTik::Error, SystemCallError, IOError => e
+      error = e.is_a?(MTik::Error) ? e : ConnectionError.new("#{e.class}: #{e.message}")
+      fail_all!(error)
+      raise error
+    end
+
+    ## Must be called with @lock held.
+    def route(sentence)
       if sentence.key?('!fatal')
-        ## FATAL ERROR has occured! (Or a '/quit' command was issued...)
-        if @data.length > 0
-          raise MTik::Error.new("Sanity check failed on receipt of '!fatal' message: #{@data.length} more bytes remain to be parsed. API utility may be buggy.")
-        end
-
-        quit = false
-        ## Iterate over all incomplete requests:
-        @requests.each_value do |r|
-          if r.done?
-            raise MTik::Error.new("Sanity check failed: an outstanding request was flagged as done!")
-          end
-          @requests.delete(r.tag)
-          r.done!
-          if r.await_completion
-            ## Pass partial reply to callback along with '!fatal' sentence
-            r.callback(sentence)
-          end
-          ## Was this a '/quit' command?
-          if r.command == '/quit'
-            quit = true
-            ## Attach the untagged '!fatal' reply to the '/quit' command:
-            r.reply.push(sentence)
-          end
-        end
-
-        ## Raise fatal error if there wasn't a '/quit' command:
-        unless quit
-          raise MTik::FatalError.new(sentence.key?('message') ? sentence['message'] : '')
-        end
-        ## On /quit, just return:
-        @parsing = oldparsing
+        route_fatal(sentence)
         return
       end
 
-      ## We expect ALL sentences thus far to be tagged:
-      unless sentence.key?('.tag')
-        ## This code tags EVERY request, so NO RESPONSE should be untagged
-        ## except maybe a '!fatal' error...
-        raise MTik::Error.new("Unexected untagged response received.")
-      end
-      rtag = sentence['.tag']
+      tag = sentence['.tag']
+      raise ProtocolError, 'Unexpected untagged response received.' unless tag
 
-      ## Find which request this reply sentence belongs to:
-      unless @requests.key?(rtag)
-        raise MTik::Error.new("Unknown tag '#{rtag}' found in response.")
-      end
-      request = @requests[rtag]
-
-      ## Sanity check: No sentences should arrive for completed requests.
-      if request.done?
-        raise MTik::Error.new("Unexpected new reply sentence received for already-completed request.")
+      req = @requests[tag]
+      unless req
+        log(:warn) { "Ignoring reply for unknown tag #{tag} from #{@host}" }
+        return
       end
 
-      ## Add the sentence to the request's reply:
-      request.reply.push(sentence)
+      done = sentence.key?('!done')
+      @requests.delete(tag) if done
+      if req.orphan?
+        req.done! if done
+        return
+      end
 
-      ## On '!done', flag the request response as complete:
-      if sentence.key?('!done')
-        request.done!
-        ## Pass the data to the callback:
-        request.callback(sentence)
-        ## Remove the request:
-        @requests.delete(request.tag)
+      req.reply << sentence
+      req.inbox << sentence
+      @mailbox << req unless @mailbox.include?(req)
+      req.done! if done
+    end
+
+    def route_fatal(sentence)
+      quit = @requests.each_value.any? { |r| r.command == '/quit' }
+      error = FatalError.new(sentence['message'].to_s)
+      @requests.each_value do |r|
+        next if r.orphan?
+
+        r.reply << sentence
+        r.inbox << sentence
+        @mailbox << r unless @mailbox.include?(r)
+        quit ? r.done! : r.fail!(error)
+      end
+      @requests.clear
+      @broken = error
+      close_transport
+      raise error unless quit
+    end
+
+    ## Run callbacks for the sentences queued for +req+ (current fiber).
+    def deliver(req)
+      sentences = @lock.synchronize do
+        list = req.inbox.dup
+        req.inbox.clear
+        @mailbox.delete(req)
+        list
+      end
+      sentences.each do |s|
+        if s.key?('!done') || s.key?('!fatal') || !req.await_completion
+          req.callback(s)
+        end
+      end
+    end
+
+    def deliver_all
+      loop do
+        req = @lock.synchronize { @mailbox.first }
+        break unless req
+
+        deliver(req)
+      end
+    end
+
+    ## Give up on a request after a per-call deadline: ask the router to
+    ## cancel it and drop whatever arrives for it later.
+    def abandon(req)
+      @lock.synchronize do
+        req.orphan!
+        @mailbox.delete(req)
+        req.fail!(TimeoutError.new('abandoned'))
+      end
+      return unless connected? && @requests.key?(req.tag)
+
+      cancel = Request.new(true, '/cancel', "=tag=#{req.tag}")
+      cancel.orphan!
+      cancel.conn(self)
+      cancel.send
+    rescue MTik::Error
+      nil
+    end
+
+    def fail_all!(error)
+      @lock.synchronize do
+        @broken ||= error
+        @requests.each_value { |r| r.fail!(error) }
+        @requests.clear
+        @changed.broadcast
+      end
+      close_transport
+    end
+
+    def close_transport
+      t = @transport
+      @transport = nil
+      t&.close
+    end
+
+    def timeout_message
+      cmds = @lock.synchronize { @requests.values.map(&:command) }
+      "Time-out while awaiting data with #{cmds.size} pending requests: '#{cmds.join("' ,'")}'"
+    end
+
+    def check_login_trap!(reply)
+      trap = reply.trap
+      raise LoginError, "Login failed: #{trap['message'] || 'Unknown error.'}" if trap
+    end
+
+    def md5_login(challenge)
+      response = Digest::MD5.hexdigest("\x00".b + @pass.b + hex2bin(challenge))
+      reply = get_reply('/login', "=name=#{@user}", "=response=00#{response}")
+      check_login_trap!(reply)
+      raise LoginError, 'Login failed: Unknown response to login.' unless reply.done?
+    end
+
+    def load_os_version
+      reply = get_reply('/system/resource/getall', '=.proplist=version')
+      @os_version = reply.find_sentence('!re')&.fetch('version', nil)
+    rescue TimeoutError, ConnectionError
+      raise
+    rescue MTik::Error
+      nil
+    end
+
+    def build_words(params, query, proplist)
+      words = []
+      params&.each { |k, v| words << "=#{safe_key(k)}=#{v}" }
+      case query
+      when nil then nil
+      when Hash then query.each { |k, v| words << "?#{safe_key(k)}=#{v}" }
+      when Array
+        query.each do |q|
+          q = q.to_s
+          raise ArgumentError, "query words must start with '?': #{q.inspect}" unless q.start_with?('?')
+
+          words << q
+        end
+      else raise ArgumentError, 'query must be a Hash or an Array of "?..." words'
+      end
+      words << "=.proplist=#{Array(proplist).map { |p| safe_key(p) }.join(',')}" if proplist
+      words
+    end
+
+    SAFE_KEY = /\A[.]?[A-Za-z0-9][A-Za-z0-9._-]*\z/
+
+    def safe_key(key)
+      key = key.to_s
+      raise ArgumentError, "invalid API parameter name: #{key.inspect}" unless SAFE_KEY.match?(key)
+
+      key
+    end
+
+    def normalize_encoding(enc)
+      case enc
+      when nil, false, :binary, :raw, 'binary', 'raw' then nil
+      else Encoding.find(enc.to_s)
+      end
+    end
+
+    def build_decoder
+      enc = @encoding
+      case enc
+      when nil then nil
+      when Encoding::UTF_8 then ->(v) { v.force_encoding(Encoding::UTF_8).scrub }
+      else ->(v) { v.force_encoding(enc).encode(Encoding::UTF_8, invalid: :replace, undef: :replace) }
+      end
+    end
+
+    def debug_sentence(dir, sentence)
+      return unless MTik.debug || MTik.verbose || @logger&.debug?
+
+      words = sentence.is_a?(Hash) ? sentence.map { |k, v| v.nil? ? k : "=#{k}=#{v}" } : sentence
+      lines = words.map { |w| SENSITIVE_WORD.match?(w) ? w.sub(/\A(=\w+=).*/m, '\1[FILTERED]') : w }
+      text = lines.map { |w| "#{dir} '#{w}'" }.join("\n")
+      if MTik.debug || MTik.verbose
+        warn("#{text}\n#{dir} END-OF-SENTENCE\n\n")
       else
-        unless request.await_completion && !request.done?
-          ## Pass the data to the callback:
-          request.callback(sentence)
-        end
-      end
-    ## Keep reading sentences as long as there is data to be parsed:
-    end while @data.length > 0
-    @parsing = oldparsing
-  end
-
-  ## Alias of send_request() with param 1 set to false
-  def request_each(command, *args, &callback)
-    return send_request(false, command, *args, &callback)
-  end
-
-  ## Alias of send_request() with param 1 set to true
-  def request(command, *args, &callback)
-    return send_request(true, command, *args, &callback)
-  end
-
-  ## Send a request to the device.
-  ## +await_completion+::  Boolean indicating whether to execute callbacks
-  ##                       only once upon request completion (if set to _true_)
-  ##                       or to execute for every received complete sentence
-  ##                       (if set to _false_).  ALTERNATIVELY, this parameter
-  ##                       may be an object (MTik::Request) to be sent, in which
-  ##                       case any command and/or arguments will be treated as
-  ##                       additional arguments to the request contained in the
-  ##                       object.
-  ## +command+::           The command to be executed.
-  ## +args+::              Zero or more arguments to the command
-  ## +callback+::          Proc/lambda code (or code block if not provided as
-  ##                       an argument) to be called.  (See the +await_completion+
-  ##
-  def send_request(await_completion, command, *args, &callback)
-    if await_completion.is_a?(MTik::Request)
-      req = await_completion
-      if req.done?
-        raise MTik::Error.new("Cannot MTik#send_request() with an already-completed MTik::Request object.")
-      end
-      req.addarg(command)
-      req.addargs(*args)
-    else
-      req = MTik::Request.new(await_completion, command, *args, &callback)
-    end
-    ## Add the new outstanding request
-    @requests[req.tag] = req
-
-    if MTik::debug || MTik::verbose
-      req.each do |x|
-        STDERR.print "<<< '#{x}' (#{x.length})\n"
+        log(:debug) { "#{@host}: #{text}" }
       end
     end
-    STDERR.print "<<< END-OF-SENTENCE\n\n" if MTik::debug || MTik::verbose
 
-    req.conn(self) ## Associate the request to this connection object:
-    return req.send
-  end
-
-  ## Send the request object over the socket
-  def xmit(req)
-    if @ssl_sock
-      @ssl_sock.write(req.request)
-    else
-      @sock.send(req.request, 0)
-    end
-
-    return req
-  end
-
-  def recv(buffer_size)
-    if @ssl_sock
-      recv_openssl(buffer_size)
-    else
-      @sock.recv(buffer_size)
-    end
-  end
-
-  # 2 cases for backwards compatibility
-  def recv_openssl(buffer_size)
-    if OpenSSL::SSL.const_defined? 'SSLErrorWaitReadable'.freeze
-      begin
-        @ssl_sock.read_nonblock(buffer_size)
-      rescue OpenSSL::SSL::SSLErrorWaitReadable
-        ''
-      end
-    else
-      begin
-        @ssl_sock.read_nonblock(buffer_size)
-      rescue OpenSSL::SSL::SSLError => e
-        return '' if e.message == 'read would block'.freeze
-        raise e
-      end
-    end
-  end
-
-  ## Send a command, then wait for the command to complete, then return
-  ## the completed reply.
-  ##
-  ## +command+::  The command to execute
-  ## +args+::     Arguments (if any)
-  ## +callback+:: Proc/lambda or code block to act as callback
-  ##
-  ## *NOTE*: This call has its own event loop that will cycle until
-  ## the command in question completes. You should:
-  ## * NOT call get_reply with a command that may not
-  ##   complete with a "!done" response on its own
-  ##   (with no additional intervention); and
-  ## * BE CAREFUL to understand how things interact if
-  ##   you mix this call with requests that generate
-  ##   continuous output.
-  def get_reply(command, *args, &callback)
-    req = send_request(true, command, *args, &callback)
-    wait_for_request(req)
-    return req.reply
-  end
-
-  ## This is exactly like get_reply() except that EACH
-  ## sentence read will result in the passed Proc/block
-  ## being called instead of just the final "!done" reply
-  def get_reply_each(command, *args, &callback)
-    req = send_request(false, command, *args, &callback)
-    wait_for_request(req)
-    return req.reply
-  end
-
-  ## Close the connection.
-  def close
-    return if @sock.nil? and @ssl_sock.nil?
-    @ssl_sock.close if @ssl_sock and !@ssl_sock.closed?
-    @sock.close if @sock and !@sock.closed?
-    @ssl_sock = nil
-    @sock = nil
-  end
-
-  ## Is the connection open?
-  def connected?
-    return @sock.nil? ? false : true
-  end
-
-  ## Because of differences in the Ruby 1.8.x vs 1.9.x 'String' class,
-  ## a 'cbyte' utility method that returns the character byte at the
-  ## specified offset of the supplied string is here defined so that
-  ## there is a single consistent method that will work with either
-  ## Ruby version (treating all strings as 8-bit binary data in Ruby 1.9+)
-  if RUBY_VERSION >= '1.9.0'
-    ## Return the byte at the offset specified from the
-    ## Ruby 1.9 8-bit binary string as an integer.
-    def cbyte(str, offset)
-      return str.encode(Encoding::BINARY)[offset].ord
-    end
-  else
-    ## Return the byte at the offset specified from the
-    ## Ruby 1.8.x character string (Ruby 1.8 doesn't
-    ## support multi-byte characters so all characters
-    ## are 8-bits in length).
-    def cbyte(str, offset)
-      return str[offset]
-    end
-  end
-
-  ## Parse binary string data and return the first 'Tik "word"
-  ## found:
-  def get_tikword(data)
-    unless data.is_a?(String)
-      raise ArgumentError.new("bad argument: expected String but got #{data.class}")
-    end
-
-    ## Be sure we're working in 8-bit binary (Ruby 1.9+):
-    if RUBY_VERSION >= '1.9.0'
-      data.force_encoding(Encoding::BINARY)
-    end
-
-    unless data.length > 0
-      return 0, nil   ## Not enough data to parse
-    end
-
-    ## The first byte tells us how the word length is encoded:
-    len = 0
-    len_byte = cbyte(data, 0)
-    if len_byte & 0x80 == 0
-      len = len_byte & 0x7f
-      i = 1
-    elsif len_byte & 0x40 == 0
-      unless data.length > 0x81
-        return 0, nil   ## Not enough data to parse
-      end
-      len = ((len_byte & 0x3f) << 8) | cbyte(data, 1)
-      i = 2
-    elsif len_byte & 0x20 == 0
-      unless data.length > 0x4002
-        return 0, nil   ## Not enough data to parse
-      end
-      len = ((len_byte & 0x1f) << 16) | (cbyte(data, 1) << 8) | cbyte(data, 2)
-      i = 3
-    elsif len_byte & 0x10 == 0
-      unless data.length > 0x200003
-        return 0, nil   ## Not enough data to parse
-      end
-      len = ((len_byte & 0x0f) << 24) | (cbyte(data, 1) << 16) | (cbyte(data, 2) << 8) | cbyte(data, 3)
-      i = 4
-    elsif len_byte == 0xf0
-      len = (cbyte(data, 1) << 24) | (cbyte(data, 2) << 16) | (cbyte(data, 3) << 8) | cbyte(data, 4)
-      i = 5
-    else
-      ## This will also catch reserved control words where the first byte is >= 0xf8
-      raise ArgumentError.new("bad argument: String length encoding is invalid")
-    end
-    if data.length - i < len
-      return 0, nil   ## Not enough data to parse
-    end
-    return i + len, data[i, len]
-  end
-
-  ## Utility to execute the "/tool/fetch" command, instructing
-  ## the device to download a file from the specified URL.
-  ## Status updates are provided via the provided callback.
-  ## +url+::      The URL to fetch the file from
-  ## +filename+:: The filename to use on the device
-  ## +timeout+::  Cancel command if a reply indicates the
-  ##              download has stalled for +timeout+ seconds.
-  ##              This is disabled by default. Disable by
-  ##              setting +timeout+ to nil or zero, enable by
-  ##              supplying a positive number of seconds.
-  ##              (OPTIONAL argument)
-  ## +callback+:: Callback called for status updates.
-  ##
-  ## The arguments passed to the callback are:
-  ## +status+::   Either 'downloading', 'connecting',
-  ##              'failed', 'requesting', or 'finished',
-  ##              otherwise a '!trap' error occured,
-  ##              and the value is the trap message.
-  ## +total+::    Final expected file size in bytes
-  ## +bytes+::    Number of bytes transferred so far
-  ## +request+::  The MTik::Request object
-  def fetch(url, filename=nil, timeout=nil, &callback)
-    require 'uri'
-
-    uri = URI(url)
-    filename = File.basename(uri.path) if filename.nil?
-
-    total  = bytes = oldbytes = 0
-    status = ''
-    done   = false
-    lastactivity = Time.now
-
-    ## RouterOS versions 4.9 and prior (not sure if this version cut-off
-    ## is exactly right) would accept the url parameter, but failed to
-    ## download the files.  So for versions older than this, we'll use
-    ## the mode/src-path/port parameters instead if possible.
-    if !@os_version.nil? && lambda {|a,b|
-      sr = %r{(?:\.|rc|beta|alpha)}
-      a = a.split(sr).map{|i| i.to_i}
-      b = b.split(sr).map{|i| i.to_i}
-      i = 0
-      while i < a.size && i < b.size
-        return -1 if a[i] < b[i]
-        return  1 if a[i] > b[i]
-        i += 1
-      end
-      return a.size <=> b.size
-    }.call(@os_version, '4.9') < 1
-      command = [
-        '/tool/fetch', '=mode=' + uri.scheme,
-        '=src-path=' + uri.path + (uri.query.size > 0 ? '?' + uri.query : ''),
-        '=dst-path=' + filename
-      ]
-      case uri.scheme
-      when 'http'
-        command << '=port=80'
-      when 'https'
-        command << '=port=443'
-      end
-    else
-      command = [
-        '/tool/fetch',
-        '=url=' + url,
-        '=dst-path=' + filename
-      ]
-    end
-
-    req = get_reply_each(command[0], *command[1..-1])  do |r, s|
-      if s.key?('!re') && !done
-        unless s.key?('status')
-          raise MTik::Error.new("Unknown response to '/tool/fetch': missing 'status' in response.")
-        end
-        status = s['status']
-        case status
-        when 'downloading'
-          total = s['total'].to_i
-          bytes = s['downloaded'].to_i
-          if bytes != oldbytes
-            lastactivity = Time.now
-          elsif timeout != 0 && !timeout.nil? && Time.now - lastactivity > timeout
-            ## Cancel the request (idle too long):
-            get_reply('/cancel', '=tag=' + r.tag) {}
-          end
-          callback.call(status, total, bytes, r)
-        when 'connecting', 'requesting'
-          callback.call(status, 0, 0, r)
-        when 'failed', 'finished'
-          bytes = total if status == 'finished'
-          callback.call(status, total, bytes, r)
-          done = true
-          ## Now terminate the download request (since it's done):
-          get_reply('/cancel', '=tag=' + r.tag) {}
-        else
-          raise MTik::Error.new("Unknown status in '/tool/fetch' response: '#{status}'")
-        end
-      elsif s.key?('!trap')
-        ## Pass trap message back (unless finished--in which case we
-        ## ignore the 'interrrupted' trap message):
-        callback.call(s['message'], total, bytes, r) if !done
-      end
-    end
-  end
-
-  ## Utility to check and update MikroTik device settings within a
-  ## specified subsection of the device.
-  def update_values(cmdpath, keyvaluepairs, &callback)
-    get_reply_each(cmdpath + '/getall') do |req, s|
-      if s.key?('!re')
-        ## Iterate over each key/value pair and check if the current
-        ## device subsection's "getall" matches one of the keys:
-        keyvaluepairs.each do |key, value|
-          ## If the key is a String, it matches if the reply sentence
-          ## has a matching key.  If the key is a Regexp, then iterate
-          ## over ALL sentence keys and find all items that match.
-          matchedkey = nil
-          if key.is_a?(String)
-            if s.key?(key)
-              matchedkey = key
-            end
-          elsif key.is_a?(Regexp)
-            s.each_key do |skey|
-              if key.match(skey)
-                matchedkey = skey
-              end
-            end
-          elsif key.is_a(Array)
-            ## Iterate over each array item and perform matching on
-            ## each String or Regexp therein:
-            key.each do |keyitem|
-              if keyitem.is_a?(String)
-                if s.key?(keyitem)
-                  matchedkey = keyitem
-                end
-              elsif keyitem.is_a?(Regexp)
-                ## Iterate over each sentence key and test matching
-                s.each_key do |skey|
-                  if key.match(skey)
-                    ## Check setting's current value:
-                    if value.is_a?(Proc)
-                      v = value.call(skey, s[skey])
-                    elsif value.is_a?(String)
-                      v = value
-                    else
-                      raise MTik::Error.new("Invalid settings value class '#{value}' (expected String or Proc)")
-                    end
-                    if s[skey] != v
-                      ## Update setting from s[skey] to v
-                    end
-                  end
-                end
-              else
-                raise MTik::Error.new("Invalid settings match class '#{keyitem}' (expected Regexp or String)")
-              end
-            end
-          else
-            raise MTik::Error.new("Invalid settings match class '#{keyitem}' (expected Array, Regexp, or String)")
-          end
-
-          if s.key?(key)
-            ## A key matches! && s[k] != v
-            oldv = s[k]
-            get_reply(cmdpath + '/set', '='+k+'='+v) do |r, sn|
-              trap = r.reply.find_sentence('!trap')
-              unless trap.nil?
-                raise MTik::Error.new("Trap while executing '#{cmdpath}/set =#{k}=#{v}': #{trap['message']}")
-              end
-              callback.call(cmdpath + '/' + k, oldv, v)
-            end
-          end
-        end
-      end
+    def log(level, &block)
+      logger = @logger || MTik.logger
+      logger&.public_send(level, &block)
     end
   end
 end
-

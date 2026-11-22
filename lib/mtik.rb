@@ -1,3 +1,5 @@
+# frozen_string_literal: true
+
 ############################################################################
 ## A Ruby library implementing the Ruby MikroTik API
 ############################################################################
@@ -32,265 +34,158 @@
 ## THE POSSIBILITY OF SUCH DAMAGE.
 ############################################################################
 # encoding: ASCII-8BIT
+## 5.x: rewritten for Ruby 3.3+/4.x, Fiber::Scheduler aware, by Tivia.
 
+require 'logger'
+
+## MTik implements the MikroTik RouterOS API.
+##
+## Quick start:
+##
+##   MTik::Connection.open(host: '10.0.0.1', user: 'api', pass: 's3cret',
+##                         unencrypted_plaintext: true) do |conn|
+##     conn.call('/ppp/active/print', proplist: %w[name address])
+##   end
 module MTik
-  require_relative 'mtik/error.rb'
-  require_relative 'mtik/fatalerror.rb'
-  require_relative 'mtik/timeouterror.rb'
-  require_relative 'mtik/request.rb'
-  require_relative 'mtik/reply.rb'
-  require_relative 'mtik/connection.rb'
-
   ## Default MikroTik RouterOS API TCP port:
   PORT = 8728
   ## Default MikroTik RouterOS API-SSL TCP port:
   PORT_SSL = 8729
-  ## Default username to use if none is specified:
+  ## Default username/password:
   USER = 'admin'
-  ## Default password to use if none is specified:
   PASS = ''
-  ## Connection timeout default -- *NOT USED* 
+  ## Seconds allowed to resolve + connect + TLS handshake:
   CONN_TIMEOUT = 60
-  ## Command timeout -- The maximum number of seconds to wait for more
-  ## API data when expecting one or more command responses.
+  ## Max seconds without receiving data while a reply is expected:
   CMD_TIMEOUT  = 60
-
-  ## Maximum number of replies before a command is auto-canceled:
+  ## Maximum number of replies before MTik.command auto-cancels a command:
   MAXREPLIES   = 1000
-
-  ## SSL is set to false by default
+  ## SSL is disabled by default
   USE_SSL = false
 
+  class << self
+    attr_accessor :verbose, :debug
+    ## Optional Logger (nil = silent). Passwords are never logged.
+    attr_accessor :logger
+  end
   @verbose = false
   @debug   = false
+  @logger  = nil
 
-  ## Access the current verbose setting (boolean)
-  def self.verbose
-    return @verbose
+  ## Compare RouterOS version strings: -1, 0 or 1.
+  def self.version_compare(a, b)
+    sep = /(?:\.|rc|beta|alpha|\s)/
+    x = a.to_s.split(sep).map(&:to_i)
+    y = b.to_s.split(sep).map(&:to_i)
+    x.zip(y).each do |i, j|
+      return -1 if j && i < j
+      return 1 if j.nil? || i > j
+    end
+    x.size <=> y.size
   end
 
-  ## Change the current verbose setting (boolean)
-  def self.verbose=(x)
-    return @verbose = x
+  ## Instantiate, connect, run one or more commands, close and return the
+  ## replies (one MTik::Reply per command).
+  ##
+  ## +:command+ may be a String, an Array (command + args) or an Array of
+  ## Arrays. +:limit+ caps the number of '!re' replies per command (commands
+  ## that never finish are canceled after +limit+ replies; nil = MAXREPLIES,
+  ## <= 0 = no limit). '/tool/fetch' is canceled when it finishes.
+  def self.command(args)
+    args = args.transform_keys(&:to_sym)
+    cmd = args[:command]
+    limit = args[:limit]
+    cmd = [[cmd]] if cmd.is_a?(String)
+    cmd = [cmd] if cmd.is_a?(Array) && !cmd[0].is_a?(Array)
+    conn_args = args.except(:command, :limit).compact
+    replies = []
+
+    Connection.open(**conn_args) do |tk|
+      cmd.each_with_index do |c, i|
+        count = 0
+        tk.send_request(false, c[0], c[1..]) do |req, sentence|
+          count += 1
+          if c[0] == '/tool/fetch'
+            req.cancel if sentence['status'] == 'finished' && req.sent?
+          elsif req.sent? && (limit.nil? ? count >= MAXREPLIES : limit.positive? && count >= limit)
+            req.cancel
+          end
+          replies[i] = req.reply if sentence.key?('!done')
+        end
+      end
+      tk.wait_all
+      tk.quit
+    end
+    replies
   end
 
-  ## Access the current debug setting (boolean)
-  def self.debug
-    return @debug
-  end
-
-  ## Change the current debug setting (boolean)
-  def self.debug=(x)
-    return @debug = x
-  end
-
-
-  ## Act as an interactive client with the device, accepting user
-  ## input from STDIN.
+  ## Interactive client reading commands from STDIN (used by bin/tikcli).
   def self.interactive_client(host, user, pass)
-    old_verbose = MTik::verbose
-    MTik::verbose = true
+    old_verbose = verbose
+    self.verbose = true
     begin
-      tk = MTik::Connection.new(:host => host, :user => user, :pass => pass)
-    rescue MTik::Error, Errno::ECONNREFUSED => e
+      tk = Connection.new(host: host, user: user, pass: pass, unencrypted_plaintext: true)
+    rescue MTik::Error, SystemCallError, SocketError => e
       print "=== LOGIN ERROR: #{e.message}\n"
       exit
     end
 
-    while true
+    loop do
       print "\nCommand (/quit to end): "
-      cmd = STDIN.gets.sub(/^\s+/, '').sub(/\s*[\r\n]*$/, '')
+      line = $stdin.gets or break
+      cmd = line.strip
       maxreply = 0
-      m = /^(\d+):/.match(cmd)
-      unless m.nil?
+      if (m = /^(\d+):/.match(cmd))
         maxreply = m[1].to_i
-        cmd.sub!(/^\d+:/, '')
+        cmd = cmd.sub(/^\d+:/, '')
       end
-      args  = cmd.split(/\s+/)
-      cmd   = args.shift
-      next if cmd == ''
+      args = cmd.split(/\s+/)
+      cmd  = args.shift
+      next if cmd.nil? || cmd.empty?
       break if cmd == '/quit'
-      unless /^(?:\/[a-zA-Z0-9-]+)+$/.match(cmd)
-        print "=== INVALID COMMAND: #{cmd}\n" if MTik::debug || MTik::verbose
-        break
+
+      unless %r{\A(?:/[a-zA-Z0-9-]+)+\z}.match?(cmd)
+        print "=== INVALID COMMAND: #{cmd}\n"
+        next
       end
-      print "=== COMMAND: #{cmd}\n" if MTik::debug || MTik::verbose
-      trap  = false
-      count = 0
-      state = 0
       begin
-        tk.send_request(false, cmd, args) do |req, sentence|
+        count = 0
+        req = tk.send_request(false, cmd, args) do |r, sentence|
           if sentence.key?('!trap')
-            trap = sentence
-            print "=== TRAP: '" + (trap.key?('message') ? trap['message'] : "UNKNOWN") + "'\n\n"
+            print "=== TRAP: '#{sentence['message'] || 'UNKNOWN'}'\n\n"
           elsif sentence.key?('!re')
             count += 1
-            ## Auto-cancel any '/tool/fetch' commands that have finished,
-            ## or commands that have received the specified number of
-            ## replies:
-            if req.state == :sent && (
-              cmd == '/tool/fetch' && sentence['status'] == 'finished'
-            ) || (maxreply > 0 && count == maxreply)
-              state = 2
-              req.cancel do |r, s|  
-                state = 1
-              end
-            end
-          elsif !sentence.key?('!done') && !sentence.key?('!fatal')
-            raise MTik::Error.new("Unknown or unexpected reply sentence type.")
-          end
-          if state == 0 && req.done?
-            state = 1
+            r.cancel if r.sent? && ((cmd == '/tool/fetch' && sentence['status'] == 'finished') ||
+                                    (maxreply.positive? && count == maxreply))
           end
         end
-        while state != 1
-          tk.wait_for_reply
-        end
+        tk.wait_for_request(req)
       rescue MTik::Error => e
         print "=== ERROR: #{e.message}\n"
       end
-      unless tk.connected?
-        begin
-          tk.login
-        rescue MTik::Error => e
-          print "=== LOGIN ERROR: #{e.message}\n"
-          tk.close
-          exit
-        end
+      next if tk.connected?
+
+      begin
+        tk.login
+      rescue MTik::Error, SystemCallError => e
+        print "=== LOGIN ERROR: #{e.message}\n"
+        exit
       end
     end
- 
-    reply = tk.get_reply('/quit')
-    unless reply[0].key?('!fatal')
-      raise MTik::Error.new("Unexpected response to '/quit' command.")
-    end
 
-    ## Extract any device-provided message from the '!fatal' response
-    ## to the /quit command:
-    print "=== SESSION TERMINATED"
-    message = ''
-    reply[0].each_key do |key|
-      next if key == '!fatal'
-      message += "'#{key}'"
-      unless reply[0][key].nil?
-        message += " => '#{reply[0][key]}'"
-      end
-    end
-    if message.length > 0
-      print ": " + message
-    else
-      print " ==="
-    end
-    print "\n\n"
-
-    unless tk.connected?
-      print "=== Disconnected ===\n\n"
-    else
-      ## In theory, this should never execute:
-      tk.close
-    end
-
-    MTik::verbose = old_verbose
+    tk.quit
+    print "=== SESSION TERMINATED ===\n\n"
+  ensure
+    self.verbose = old_verbose
   end
-
-
-  ## An all-in-one function to instantiate, connect, send one or
-  ## more commands, retrieve the response(s), close the connection,
-  ## and return the response(s).
-  ##
-  ## PARAMETERS:
-  ##   All parameters supplied to this method are contained in a
-  ##   single hash.  Here are available hash keys:
-  ##
-  ##     :host    => the host name or IP to connect to
-  ##     :user    => the API user ID to authenticate with
-  ##     :pass    => the API password to authenticate with
-  ##     :command => one or more API commands to execute
-  ##     :limit   => an OPTIONAL integer reply limit
-  ##
-  ## The :command parameter may be:
-  ##   * A single string representing a single API command to execute
-  ##   * An array of strings in which case the first string is the API
-  ##     command to execute and each subsequent array item is an API
-  ##     parameter or argument.
-  ##   * An array of arrays -- Multiple API command may be executed
-  ##     in sequence.  Each subarray is an array of strings containing
-  ##     an API command and zero or more parameters.
-  ##
-  ## The :limit parameter if present specifies an integer.  This parameter
-  ## is to be used whenever executing one or more API commands that do
-  ## not terminate with a '!done' response sentence, but instead keep
-  ## sending '!re' reply sentences.
-  ##
-  ## An exception is the '/tools/fetch' API command, which this method
-  ## will auto-cancel when it finishes.
-  ##
-  ## Regarding the :limit parameter:
-  ##  * If present and the integer is zero or negative, THERE WILL BE
-  ##    NO LIMIT ENFORCED on the number of replies from each API command.
-  ##    *WARNING:* If you do NOT limit the number of replies when
-  ##    executing an API command like <i>"/interface/montitor-traffic"</i>
-  ##    this method may not ever terminate and may consume memory
-  ##    buffering replies until resources are exhausted.
-  ##  * If present and a positive integer, each API command may at
-  ##    most receive the specified number of reply sentences, after which
-  ##    the command will automatically be canceled.  This is useful
-  ##    to terminate commands that would otherwise keep sending output
-  ##    forever.
-  ##  * If NOT present, or if nil, the default reply limit as contained
-  ##    in the MAXREPLIES constant will be enforced. *WARNING:* This
-  ##    default limit could be so large that this method would not
-  ##    return for a long time, waiting for the number of replies.
-  ##
-  ## Remember that the limit applies separately to each API command
-  ## executed.
-  def self.command(args)
-    tk = MTik::Connection.new(
-      :host => args[:host],
-      :user => args[:user],
-      :pass => args[:pass],
-      :port => args[:port],
-      :conn_timeout => args[:conn_timeout],
-      :cmd_timeout  => args[:cmd_timeout]
-    )
-    limit = args[:limit]  ## Optional reply limit
-    cmd = args[:command]
-    replies = Array.new
-    if cmd.is_a?(String)
-      ## Single command, no arguments
-      cmd = [ [ cmd ] ]
-    elsif cmd.is_a?(Array) && !cmd[0].is_a?(Array)
-      ## Single command, possibly arguments
-      cmd = [ cmd ]
-    end
-
-    cmd.each_index do |i|
-      c = cmd[i]
-      replycount = 0
-      tk.send_request(false, c[0], c[1,c.length-1]) do |req, sentence|
-        replycount += 1
-        if c[0] == '/tool/fetch'
-          if sentence['status'] == 'finished' && req.state == :sent
-            ## Cancel 'finished' fetch commands
-            req.cancel
-          end
-        elsif req.state == :sent && (
-          limit.nil? ? (replycount >= MAXREPLIES) : (limit > 0 && replycount >= limit)
-        )
-          ## Auto-cancel any command after the maximum number of replies:
-          req.cancel
-        end
-        if sentence.key?('!done')
-          replies[i] = req.reply
-        end
-      end
-    end
-
-    tk.wait_all ## Event loop -- wait for all commands to finish
-    tk.get_reply('/quit')
-    tk.close
-    return replies
-  end
-
 end
 
+require_relative 'mtik/version'
+require_relative 'mtik/errors'
+require_relative 'mtik/protocol'
+require_relative 'mtik/transport'
+require_relative 'mtik/reply'
+require_relative 'mtik/request'
+require_relative 'mtik/connection'
+require_relative 'mtik/circuit_breaker'
+require_relative 'mtik/pool'

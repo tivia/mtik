@@ -1,3 +1,22 @@
+2026-11-22 (5.0.0)
+    * Rewritten for Ruby >= 3.3 (target 4.x). No runtime dependencies.
+    * Fiber::Scheduler aware non-blocking I/O (DNS, connect, TLS, read, write):
+      concurrent under Async/Falcon, plain blocking in threads.
+    * Multiplexed connection safe to share between fibers/threads; callbacks run
+      in the waiting fiber.
+    * Deadlines: conn_timeout (DNS+TCP+TLS), cmd_timeout (idle), per call
+      timeout that cancels only that command.
+    * Failure model: network/protocol errors close the connection and fail all
+      pending requests. New errors: ConnectionError, LoginError, ProtocolError,
+      TrapError, CircuitOpenError, PoolTimeoutError.
+    * MTik::Pool and MTik::CircuitBreaker.
+    * Modern API: Connection#call, #call_ret, #stream, #get_reply!, Connection.open.
+    * Security: password filtered from inspect/logs, empty words refused
+      (sentence injection), validated parameter names, TLS 1.2+ and optional
+      certificate verification, max_word_size limit.
+    * Fixes: 5-byte length prefix, partial writes, multi-line values truncated,
+      1s sleep on SSL reads, update_values, thread-unsafe tag counter.
+
 2014-02-14 (14 FEB 2014)  VERSION 4.2.3  Aaron D. Gifford (http://www.aarongifford.com)
  * Update to fetch() utility, along with some very minor some cosmetic changes
 
