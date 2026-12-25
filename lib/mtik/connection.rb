@@ -41,6 +41,10 @@ class MTik::Connection
   require 'digest/md5'
   require 'openssl'
 
+  ## Raised when the connection to the device never opens
+  CONNECT_ERRORS = [Errno::ECONNREFUSED, Errno::ETIMEDOUT, Errno::ENETUNREACH,
+                    Errno::EHOSTUNREACH].freeze
+
   ## Initialize/construct the new _MTik_ object.  One or more
   ## key/value pair style arguments must be specified. The one
   ## required argument is the host or IP of the device to connect
@@ -144,6 +148,11 @@ class MTik::Connection
     if reply.first.key?('!re') && reply.first['version']
       @os_version = reply.first['version']
     end
+  rescue *CONNECT_ERRORS
+    ## connect() does not check the socket after select(), so a refused or
+    ## unreachable device only raises here, on the first write
+    close
+    raise
   end
 
   ## Connect to the device
@@ -167,9 +176,8 @@ class MTik::Connection
 
     connect_ssl(@sock) if @use_ssl
 
-    rescue Errno::ECONNREFUSED, Errno::ETIMEDOUT, Errno::ENETUNREACH,
-           Errno::EHOSTUNREACH => e
-      @sock = nil
+    rescue *CONNECT_ERRORS => e
+      close
       raise e ## Re-raise the exception
     end
   end
