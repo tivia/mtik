@@ -37,6 +37,8 @@ module MTik
   require_relative 'mtik/error.rb'
   require_relative 'mtik/fatalerror.rb'
   require_relative 'mtik/timeouterror.rb'
+  require_relative 'mtik/unsupportedtexterror.rb'
+  require_relative 'mtik/text.rb'
   require_relative 'mtik/request.rb'
   require_relative 'mtik/reply.rb'
   require_relative 'mtik/connection.rb'

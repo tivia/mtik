@@ -116,7 +116,7 @@ class MTik::Request < Array
         ## normal parameter charactre '=', nor the query character
         ## '?' with the ordinary parameter character '=':
         arg.each do |key, value|
-          key = '=' + key unless /^[\?\=\.]/.match(key)
+          key = '=' + key unless /^[\?\=\.]/.match(key.b)
           addarg(key + '=' + value)
         end
       else
@@ -127,7 +127,8 @@ class MTik::Request < Array
 
   ## Append a single argument to the not-yet-sent request
   def addarg(arg)
-    unless /^\.tag=/.match(arg)
+    ## Matched on bytes: invalid UTF-8 has to reach push, which reports it
+    unless /^\.tag=/.match(arg.b)
       self.push(arg)
     end
   end
@@ -271,6 +272,6 @@ class MTik::Request < Array
   end
 
   def push(arg)
-    super(arg.dup.force_encoding('utf-8').encode('iso-8859-1'))
+    super(MTik::Text.to_iso_8859_1(arg))
   end
 end

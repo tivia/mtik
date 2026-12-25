@@ -100,6 +100,11 @@ class MTik::Connection
 
   ## Connect and login to the device using the API
   def login
+    ## Converted before connecting, so a login the device cannot hold sends nothing
+    MTik::Text.to_iso_8859_1("=name=#{@user}")
+    ## The challenge response hashes the bytes the device stores for the password
+    password = MTik::Text.to_iso_8859_1("=password=#{@pass}").byteslice('=password='.bytesize..-1).b
+
     connect
     unless connected?
       raise MTik::Error.new("Login failed: Unable to connect to device.")
@@ -128,7 +133,7 @@ class MTik::Connection
       challenge = hex2bin(reply[0]['ret'])
 
       ## Generate reply MD5 hash and convert binary hash to hex string:
-      response  = Digest::MD5.hexdigest(0.chr + @pass + challenge)
+      response  = Digest::MD5.hexdigest(0.chr + password + challenge)
 
       ## Send second /login command with our response:
       reply = get_reply('/login', '=name=' + @user, '=response=00' + response)
