@@ -111,7 +111,7 @@ class TextEncodingTest < Minitest::Test
 
   ## A word with no '=' prefix may be the value itself, so it is never named as the field
   def test_a_bare_word_is_never_reported_as_the_field
-    error = assert_nothing_sent { connection.get_reply('/ppp/secret/add', 'Segredo€=1') }
+    error = assert_nothing_sent { connection.get_reply('/ppp/secret/add', 'Segredo2024=€') }
 
     assert_nil error.field
     assert_equal 'character U+20AC does not exist in ISO-8859-1', error.message
