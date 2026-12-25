@@ -26,7 +26,9 @@ Gem::Specification.new do |spec|
     'lib/mtik/fatalerror.rb',
     'lib/mtik/reply.rb',
     'lib/mtik/request.rb',
-    'lib/mtik/timeouterror.rb'
+    'lib/mtik/timeouterror.rb',
+    'lib/mtik/unsupportedtexterror.rb',
+    'lib/mtik/text.rb'
   ]
   spec.executables = [ 'tikcli', 'tikcommand', 'tikfetch' ]
 end
